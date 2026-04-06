@@ -10,9 +10,20 @@ ZK_DB_PATH = Path(os.getenv("ZK_DB_PATH", "./data/db/zettelkasten.db")).resolve(
 ZK_HOST = os.getenv("ZK_HOST", "127.0.0.1")
 ZK_PORT = int(os.getenv("ZK_PORT", "8088"))
 
-ZK_LLM_PROVIDER = os.getenv("ZK_LLM_PROVIDER", "stub")
+ZK_LLM_PROVIDER = os.getenv("ZK_LLM_PROVIDER", "stub")  # openai | anthropic | zai | kimi | moonshot | ollama | stub
+ZK_LLM_MODEL = os.getenv("ZK_LLM_MODEL", "")  # optional: override default model per provider
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 OPENAI_API_BASE = os.getenv("OPENAI_API_BASE", "")
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
+ZAI_API_KEY = os.getenv("ZAI_API_KEY", "")
+# kimi: two auth modes --
+#   1. API key from membership page (set KIMI_API_KEY=sk-kimi-...)
+#   2. OAuth tokens from kimi-cli (run 'kimi login' first), no API key needed
+KIMI_API_KEY = os.getenv("KIMI_API_KEY", "")
+
+MOONSHOT_API_KEY = os.getenv("MOONSHOT_API_KEY", "")
+
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
 
 # Summary Configuration
 ZK_SUMMARY_MAX_LENGTH = int(os.getenv("ZK_SUMMARY_MAX_LENGTH", "280"))
