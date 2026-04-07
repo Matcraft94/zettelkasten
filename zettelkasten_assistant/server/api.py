@@ -14,6 +14,9 @@ from ..services.communities import CommunityService
 from ..services.query_transform import QueryTransformService
 from ..services.crag import CRAGService
 from ..services.raptor import RAPTORService
+from ..services.adaptive import AdaptiveRAGService
+from ..services.graph_rag import GraphRAGService
+from ..services.agentic_rag import AgenticRAGService
 from ..models.note import Note
 from ..storage.utils import inverse_link_type
 
@@ -35,6 +38,10 @@ communities_svc = CommunityService(db=db)
 query_transform_svc = QueryTransformService(llm=llm, embeddings=embeddings)
 crag_svc = CRAGService(llm=llm, search_svc=search_svc)
 raptor_svc = RAPTORService(db=db, llm=llm, communities=communities_svc)
+
+graph_rag_svc = GraphRAGService(db=db, search_svc=search_svc, communities=communities_svc)
+adaptive_svc = AdaptiveRAGService(llm=llm, search_svc=search_svc, query_transform=query_transform_svc, crag=crag_svc)
+agentic_svc = AgenticRAGService(llm=llm, search_svc=search_svc, query_transform=query_transform_svc, crag=crag_svc, graph_rag=graph_rag_svc)
 
 class NoteIn(BaseModel):
     title: str
@@ -218,6 +225,31 @@ def raptor_tree(max_levels: int = 3):
 def raptor_search(q: str, top_k: int = 5):
     """Search summaries across all levels of the RAPTOR tree."""
     return raptor_svc.get_relevant_summaries(q, top_k=top_k)
+
+
+# ------------------- Adaptive RAG -------------------
+
+@app.get("/search/adaptive")
+def adaptive_search(q: str, top_k: int = 10):
+    """Adaptive search: classifies query complexity and routes to optimal strategy."""
+    return adaptive_svc.search(q, top_k=top_k)
+
+
+# ------------------- Graph RAG -------------------
+
+@app.get("/search/graph")
+def graph_search(q: str, max_hops: int = 3, max_notes: int = 5):
+    """Graph-based search: traverses note graph from seed entities."""
+    return graph_rag_svc.search(q, max_hops=max_hops, max_notes=max_notes)
+
+
+# ------------------- Agentic RAG -------------------
+
+@app.post("/search/agentic")
+def agentic_search(q: str, top_k: int = 5, max_iterations: int = 3):
+    """Agentic search: autonomous iterative retrieval loop."""
+    result = agentic_svc.search(q, top_k=top_k, max_iterations=max_iterations)
+    return result
 
 
 class SummaryRequest(BaseModel):
