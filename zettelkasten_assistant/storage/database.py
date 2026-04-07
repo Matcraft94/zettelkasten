@@ -185,16 +185,22 @@ class ZKDB:
             return []
         import struct
         serialized = struct.pack(f"{len(query_vector)}f", *query_vector)
-        rows = self.conn.execute("""
-            SELECT vec_notes.rowid, vec_notes.distance,
-                   z.id, z.title, z.summary
-            FROM vec_notes
-            JOIN zettel ON vec_notes.rowid = z.rowid
-            WHERE embedding MATCH ?
-            ORDER BY distance
-            LIMIT ?
+        # Two-step: get rowids from vec_notes, then fetch note details
+        vec_rows = self.conn.execute("""
+            SELECT rowid, distance FROM vec_notes
+            WHERE embedding MATCH ? ORDER BY distance LIMIT ?
         """, (serialized, top_k)).fetchall()
-        return [dict(r) for r in rows]
+        results = []
+        for vr in vec_rows:
+            note = self.conn.execute(
+                "SELECT id, title, summary FROM zettel WHERE rowid=?", (vr["rowid"],)
+            ).fetchone()
+            if note:
+                results.append({
+                    "id": note["id"], "title": note["title"],
+                    "summary": note["summary"] or "", "distance": vr["distance"],
+                })
+        return results
 
     def hybrid_search(self, query: str, query_vector: list, top_k: int = 10,
                       rrf_k: int = 60, alpha: float = 0.5) -> list:

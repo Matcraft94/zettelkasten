@@ -10,6 +10,10 @@ from ..services.llm import LLMClient
 from ..services.workflow import CEQRC
 from ..services.embeddings import EmbeddingService
 from ..services.search import HybridSearchService
+from ..services.communities import CommunityService
+from ..services.query_transform import QueryTransformService
+from ..services.crag import CRAGService
+from ..services.raptor import RAPTORService
 from ..models.note import Note
 from ..storage.utils import inverse_link_type
 
@@ -26,6 +30,11 @@ embeddings = EmbeddingService(
     dimensions=ZK_EMBEDDING_DIMENSIONS,
 )
 search_svc = HybridSearchService(db=db, embeddings=embeddings, llm=llm)
+
+communities_svc = CommunityService(db=db)
+query_transform_svc = QueryTransformService(llm=llm, embeddings=embeddings)
+crag_svc = CRAGService(llm=llm, search_svc=search_svc)
+raptor_svc = RAPTORService(db=db, llm=llm, communities=communities_svc)
 
 class NoteIn(BaseModel):
     title: str
@@ -136,6 +145,80 @@ def search_with_context(q: str, top_k: int = 5):
     results = search_svc.search(q, top_k=top_k)
     context = search_svc.get_context(q, results, max_notes=top_k)
     return {"query": q, "results": results, "context": context}
+
+# ------------------- Community Detection -------------------
+
+@app.get("/communities")
+def list_communities(algorithm: str = "louvain", min_size: int = 2):
+    """Detect and return note communities/clusters."""
+    return communities_svc.detect_communities(algorithm=algorithm, min_size=min_size)
+
+
+@app.get("/communities/{community_id}")
+def get_community(community_id: int):
+    """Get detailed info about a specific community."""
+    result = communities_svc.get_community_summary(community_id)
+    if not result:
+        raise HTTPException(status_code=404, detail="Community not found")
+    return result
+
+
+@app.get("/notes/{note_id}/community")
+def get_note_community(note_id: str):
+    """Find which community a note belongs to."""
+    result = communities_svc.get_note_community(note_id)
+    if not result:
+        return {"community": None}
+    return {"community": result}
+
+
+# ------------------- Query Transforms -------------------
+
+@app.post("/query/hyde")
+def hyde_transform(q: str, n_docs: int = 1):
+    """Transform query using HyDE (Hypothetical Document Embeddings)."""
+    result = query_transform_svc.hyde_transform(q, n_documents=n_docs)
+    return result
+
+
+@app.post("/query/step-back")
+def step_back_transform(q: str):
+    """Generate a broader version of the query."""
+    broader = query_transform_svc.step_back_transform(q)
+    return {"original": q, "step_back": broader}
+
+
+@app.post("/query/decompose")
+def decompose_query(q: str, n_subqueries: int = 3):
+    """Decompose a complex query into sub-queries."""
+    subqueries = query_transform_svc.decompose_query(q, n_subqueries=n_subqueries)
+    return {"original": q, "subqueries": subqueries}
+
+
+# ------------------- CRAG (Corrective RAG) -------------------
+
+@app.get("/search/corrective")
+def corrective_search(q: str, top_k: int = 10, mode: str = "hybrid",
+                      max_attempts: int = 2):
+    """Search with automatic correction for poor retrieval results."""
+    result = crag_svc.search_with_correction(q, top_k=top_k, mode=mode,
+                                             max_attempts=max_attempts)
+    return result
+
+
+# ------------------- RAPTOR Hierarchical Summaries -------------------
+
+@app.get("/raptor/tree")
+def raptor_tree(max_levels: int = 3):
+    """Build and return the hierarchical summary tree."""
+    return raptor_svc.build_tree(max_levels=max_levels)
+
+
+@app.get("/raptor/search")
+def raptor_search(q: str, top_k: int = 5):
+    """Search summaries across all levels of the RAPTOR tree."""
+    return raptor_svc.get_relevant_summaries(q, top_k=top_k)
+
 
 class SummaryRequest(BaseModel):
     text: str
