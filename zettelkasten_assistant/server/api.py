@@ -3,11 +3,13 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from typing import List, Optional, Dict, Any
 import uvicorn
-from ..config import ZK_NOTES_DIR, ZK_DB_PATH, ZK_HOST, ZK_PORT, ZK_LLM_PROVIDER, OPENAI_API_KEY, OPENAI_API_BASE, ZK_SUMMARY_MAX_LENGTH
+from ..config import ZK_NOTES_DIR, ZK_DB_PATH, ZK_HOST, ZK_PORT, ZK_LLM_PROVIDER, OPENAI_API_KEY, OPENAI_API_BASE, ZK_SUMMARY_MAX_LENGTH, ZK_EMBEDDING_PROVIDER, ZK_EMBEDDING_MODEL, ZK_EMBEDDING_DIMENSIONS, ZK_EMBEDDING_BATCH_SIZE
 from ..storage.repository import NoteRepository
 from ..storage.database import ZKDB
 from ..services.llm import LLMClient
 from ..services.workflow import CEQRC
+from ..services.embeddings import EmbeddingService
+from ..services.search import HybridSearchService
 from ..models.note import Note
 from ..storage.utils import inverse_link_type
 
@@ -17,6 +19,13 @@ repo = NoteRepository(ZK_NOTES_DIR)
 db = ZKDB(ZK_DB_PATH)
 llm = LLMClient(provider=ZK_LLM_PROVIDER, api_key=OPENAI_API_KEY, api_base=OPENAI_API_BASE)
 flow = CEQRC(repo, db, llm)
+
+embeddings = EmbeddingService(
+    provider=ZK_EMBEDDING_PROVIDER,
+    model=ZK_EMBEDDING_MODEL,
+    dimensions=ZK_EMBEDDING_DIMENSIONS,
+)
+search_svc = HybridSearchService(db=db, embeddings=embeddings, llm=llm)
 
 class NoteIn(BaseModel):
     title: str
@@ -78,8 +87,55 @@ def delete_note(note_id: str):
     return {"ok": True}
 
 @app.get("/search")
-def search(q: str, tag: Optional[str] = None):
-    return db.search(q, tag)
+def search(q: str, tag: Optional[str] = None, mode: str = "hybrid", top_k: int = 10,
+           expand: bool = True, rerank: bool = True, alpha: float = 0.5):
+    """Search notes. Modes: 'fts' (keyword), 'vector' (semantic), 'hybrid' (RRF fusion)."""
+    if mode == "fts" and tag:
+        return db.search(q, tag)
+    results = search_svc.search(q, top_k=top_k, mode=mode, expand_query=expand, rerank=rerank, alpha=alpha)
+    return results
+
+@app.post("/notes/{note_id}/embed")
+def embed_note(note_id: str):
+    """Generate and store embedding for a note."""
+    try:
+        note = repo.load(note_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Note not found")
+    text = f"{note.title}\n{note.body}"
+    vector = embeddings.embed_text(text)
+    db.upsert_embedding(note_id, vector)
+    return {"ok": True, "dimensions": len(vector), "provider": embeddings.provider}
+
+
+@app.post("/embeddings/backfill")
+def backfill_embeddings():
+    """Generate embeddings for all notes that don't have one yet."""
+    notes = repo.list_all()
+    embedded = 0
+    skipped = 0
+    for note in notes:
+        # Check if already embedded (try to find in vec_notes)
+        if db.vec_enabled:
+            row = db.conn.execute("SELECT rowid FROM zettel WHERE id=?", (note.id,)).fetchone()
+            if row:
+                existing = db.conn.execute("SELECT rowid FROM vec_notes WHERE rowid=?", (row["rowid"],)).fetchone()
+                if existing:
+                    skipped += 1
+                    continue
+        text = f"{note.title}\n{note.body}"
+        vector = embeddings.embed_text(text)
+        db.upsert_embedding(note_id=note.id, vector=vector)
+        embedded += 1
+    return {"embedded": embedded, "skipped": skipped, "total": len(notes)}
+
+
+@app.get("/search/context")
+def search_with_context(q: str, top_k: int = 5):
+    """Search and return formatted context for LLM injection."""
+    results = search_svc.search(q, top_k=top_k)
+    context = search_svc.get_context(q, results, max_notes=top_k)
+    return {"query": q, "results": results, "context": context}
 
 class SummaryRequest(BaseModel):
     text: str

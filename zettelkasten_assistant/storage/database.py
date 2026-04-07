@@ -12,6 +12,8 @@ class ZKDB:
         self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self._init_schema()
+        self._vec_enabled = False
+        self._init_vec()
 
     def _init_schema(self):
         c = self.conn.cursor()
@@ -74,6 +76,26 @@ class ZKDB:
         """)
         self.conn.commit()
 
+    def _init_vec(self):
+        """Try to load sqlite-vec extension. Graceful fallback if not available."""
+        try:
+            import sqlite_vec
+            self.conn.enable_load_extension(True)
+            sqlite_vec.load(self.conn)
+            self.conn.enable_load_extension(False)
+            self._vec_enabled = True
+            self._init_vec_schema()
+        except Exception as e:
+            print(f"[DB] sqlite-vec not available (vector search disabled): {e}")
+            self._vec_enabled = False
+
+    def _init_vec_schema(self, dimensions: int = 768):
+        """Create virtual table for vector embeddings."""
+        self.conn.execute(
+            f"CREATE VIRTUAL TABLE IF NOT EXISTS vec_notes USING vec0(embedding float[{dimensions}])"
+        )
+        self.conn.commit()
+
     # ------------------- Note CRUD -------------------
     def upsert_note(self, note: Note):
         c = self.conn.cursor()
@@ -103,6 +125,7 @@ class ZKDB:
         self.conn.commit()
 
     def delete_note(self, note_id: str):
+        self.delete_embedding(note_id)
         self.conn.execute("DELETE FROM zettel WHERE id=?", (note_id,))
         self.conn.commit()
 
@@ -130,6 +153,111 @@ class ZKDB:
             updated = created
         return Note(id=r["id"], title=r["title"], body=r["body"], summary=r["summary"] or "", tags=tags, links=links,
                     created_at=created, updated_at=updated, status="PERMANENT")
+
+    # ------------------- Vector Search -------------------
+    def upsert_embedding(self, note_id: str, vector: list):
+        """Insert or update embedding for a note. Uses DELETE+INSERT (sqlite-vec limitation)."""
+        if not self._vec_enabled:
+            return
+        import struct
+        serialized = struct.pack(f"{len(vector)}f", *vector)
+        # Get the rowid for this note
+        row = self.conn.execute("SELECT rowid FROM zettel WHERE id=?", (note_id,)).fetchone()
+        if not row:
+            return
+        rowid = row["rowid"]
+        self.conn.execute("DELETE FROM vec_notes WHERE rowid=?", (rowid,))
+        self.conn.execute("INSERT INTO vec_notes(rowid, embedding) VALUES (?, ?)", (rowid, serialized))
+        self.conn.commit()
+
+    def delete_embedding(self, note_id: str):
+        """Delete embedding for a note."""
+        if not self._vec_enabled:
+            return
+        row = self.conn.execute("SELECT rowid FROM zettel WHERE id=?", (note_id,)).fetchone()
+        if row:
+            self.conn.execute("DELETE FROM vec_notes WHERE rowid=?", (row["rowid"],))
+            self.conn.commit()
+
+    def vector_search(self, query_vector: list, top_k: int = 10) -> list:
+        """Search notes by vector similarity (cosine distance)."""
+        if not self._vec_enabled:
+            return []
+        import struct
+        serialized = struct.pack(f"{len(query_vector)}f", *query_vector)
+        rows = self.conn.execute("""
+            SELECT vec_notes.rowid, vec_notes.distance,
+                   z.id, z.title, z.summary
+            FROM vec_notes
+            JOIN zettel ON vec_notes.rowid = z.rowid
+            WHERE embedding MATCH ?
+            ORDER BY distance
+            LIMIT ?
+        """, (serialized, top_k)).fetchall()
+        return [dict(r) for r in rows]
+
+    def hybrid_search(self, query: str, query_vector: list, top_k: int = 10,
+                      rrf_k: int = 60, alpha: float = 0.5) -> list:
+        """Hybrid search combining FTS5 and vector search with Reciprocal Rank Fusion.
+
+        Args:
+            query: Text query for FTS5
+            query_vector: Embedding vector for semantic search
+            top_k: Number of results to return
+            rrf_k: RRF constant (default 60, from Cormack et al.)
+            alpha: Weight for vector results (1-alpha for FTS5). 0.5 = balanced.
+        """
+        if not self._vec_enabled:
+            return self.search(query)
+
+        import struct
+        serialized = struct.pack(f"{len(query_vector)}f", *query_vector)
+
+        # RRF fusion: score = (1-alpha)/(k+fts_rank) + alpha/(k+vec_rank)
+        rows = self.conn.execute("""
+            WITH fts_results AS (
+                SELECT rowid, ROW_NUMBER() OVER (ORDER BY rank) AS fts_rank
+                FROM zettel_fts
+                WHERE zettel_fts MATCH ?
+                LIMIT ?
+            ),
+            vec_results AS (
+                SELECT rowid, ROW_NUMBER() OVER (ORDER BY distance) AS vec_rank
+                FROM vec_notes
+                WHERE embedding MATCH ?
+                LIMIT ?
+            )
+            SELECT
+                COALESCE(f.rowid, v.rowid) as rowid,
+                COALESCE(?, 0) * COALESCE(1.0 / (? + f.fts_rank), 0) +
+                COALESCE(?, 0) * COALESCE(1.0 / (? + v.vec_rank), 0) as rrf_score
+            FROM fts_results f
+            FULL OUTER JOIN vec_results v ON f.rowid = v.rowid
+            ORDER BY rrf_score DESC
+            LIMIT ?
+        """, (query, top_k * 2, serialized, top_k * 2,
+              1.0 - alpha, rrf_k, alpha, rrf_k, top_k)).fetchall()
+
+        # Fetch note details for matched rowids
+        results = []
+        for r in rows:
+            note = self.conn.execute(
+                "SELECT id, title, summary FROM zettel WHERE rowid=?", (r["rowid"],)
+            ).fetchone()
+            if note:
+                results.append({
+                    "id": note["id"],
+                    "title": note["title"],
+                    "summary": note["summary"] or "",
+                    "score": r["rrf_score"],
+                    "source": "hybrid",
+                })
+        return results
+
+    @property
+    def vec_enabled(self) -> bool:
+        """Whether sqlite-vec is available for vector search."""
+        return self._vec_enabled
 
     # ------------------- Search & Analytics -------------------
     def search(self, query: str, tag: Optional[str] = None) -> list:

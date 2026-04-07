@@ -25,6 +25,12 @@ MOONSHOT_API_KEY = os.getenv("MOONSHOT_API_KEY", "")
 
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
 
+# Embedding Configuration (for vector search)
+ZK_EMBEDDING_PROVIDER = os.getenv("ZK_EMBEDDING_PROVIDER", "stub")  # ollama | sentence-transformers | stub
+ZK_EMBEDDING_MODEL = os.getenv("ZK_EMBEDDING_MODEL", "nomic-embed-text")
+ZK_EMBEDDING_DIMENSIONS = int(os.getenv("ZK_EMBEDDING_DIMENSIONS", "768"))
+ZK_EMBEDDING_BATCH_SIZE = int(os.getenv("ZK_EMBEDDING_BATCH_SIZE", "32"))
+
 # Summary Configuration
 ZK_SUMMARY_MAX_LENGTH = int(os.getenv("ZK_SUMMARY_MAX_LENGTH", "280"))
 
