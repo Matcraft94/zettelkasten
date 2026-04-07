@@ -71,6 +71,21 @@ class ZKDB:
         CREATE INDEX IF NOT EXISTS idx_link_from ON link(source_id);
         CREATE INDEX IF NOT EXISTS idx_link_to ON link(target_id);
         CREATE INDEX IF NOT EXISTS idx_link_type ON link(type);
+        CREATE TABLE IF NOT EXISTS source_document(
+            id TEXT PRIMARY KEY,
+            filename TEXT NOT NULL,
+            original_path TEXT DEFAULT '',
+            file_hash TEXT NOT NULL,
+            file_size INTEGER DEFAULT 0,
+            mime_type TEXT DEFAULT '',
+            upload_date TEXT NOT NULL,
+            status TEXT DEFAULT 'uploaded',
+            extraction_method TEXT DEFAULT '',
+            language TEXT DEFAULT 'auto',
+            notes_created INTEGER DEFAULT 0,
+            error_message TEXT DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_source_hash ON source_document(file_hash);
         PRAGMA journal_mode=WAL;
         PRAGMA synchronous=NORMAL;
         """)
@@ -315,3 +330,61 @@ class ZKDB:
               AND z.id NOT IN (SELECT target_id FROM link)
         """).fetchall()
         return [dict(r) for r in rows]
+
+    # ------------------- Source Document CRUD -------------------
+    def upsert_source_document(self, doc_id: str, filename: str, file_hash: str,
+                               file_size: int = 0, mime_type: str = "",
+                               original_path: str = "", language: str = "auto"):
+        self.conn.execute("""
+            INSERT INTO source_document(id, filename, original_path, file_hash,
+                                        file_size, mime_type, upload_date, status, language)
+            VALUES(?,?,?,?,?,?,datetime('now'),'uploaded',?)
+            ON CONFLICT(id) DO UPDATE SET
+                filename=excluded.filename,
+                file_hash=excluded.file_hash,
+                file_size=excluded.file_size,
+                mime_type=excluded.mime_type,
+                status='uploaded'
+        """, (doc_id, filename, original_path, file_hash, file_size, mime_type, language))
+        self.conn.commit()
+
+    def get_source_document(self, doc_id: str) -> Optional[dict]:
+        r = self.conn.execute(
+            "SELECT * FROM source_document WHERE id=?", (doc_id,)
+        ).fetchone()
+        return dict(r) if r else None
+
+    def find_source_by_hash(self, file_hash: str) -> Optional[dict]:
+        r = self.conn.execute(
+            "SELECT * FROM source_document WHERE file_hash=?", (file_hash,)
+        ).fetchone()
+        return dict(r) if r else None
+
+    def update_source_status(self, doc_id: str, status: str,
+                             extraction_method: str = "",
+                             notes_created: int = 0, error_message: str = ""):
+        self.conn.execute("""
+            UPDATE source_document
+            SET status=?, extraction_method=?, notes_created=?, error_message=?
+            WHERE id=?
+        """, (status, extraction_method, notes_created, error_message, doc_id))
+        self.conn.commit()
+
+    def list_source_documents(self, status: Optional[str] = None,
+                              limit: int = 50, offset: int = 0) -> list:
+        if status:
+            rows = self.conn.execute(
+                "SELECT * FROM source_document WHERE status=? ORDER BY upload_date DESC LIMIT ? OFFSET ?",
+                (status, limit, offset),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM source_document ORDER BY upload_date DESC LIMIT ? OFFSET ?",
+                (limit, offset),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_source_document(self, doc_id: str):
+        self.conn.execute("DELETE FROM source_document WHERE id=?", (doc_id,))
+        self.conn.commit()
+

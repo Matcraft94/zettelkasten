@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import List, Dict, Optional
+from .source import SourceMetadata
 
 @dataclass
 class Note:
@@ -14,6 +15,7 @@ class Note:
     created_at: datetime = field(default_factory=datetime.utcnow)
     updated_at: datetime = field(default_factory=datetime.utcnow)
     status: str = "SEED"  # SEED|DRAFT|REFINED|PERMANENT
+    source: Optional[SourceMetadata] = None  # Document provenance (optional)
 
     def to_markdown(self) -> str:
         import yaml
@@ -27,6 +29,8 @@ class Note:
             "updated_at": self.updated_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "status": self.status,
         }
+        if self.source is not None:
+            meta["source"] = self.source.to_dict()
         yaml_front = yaml.safe_dump(meta, sort_keys=False).strip()
         return f"---\n{yaml_front}\n---\n{self.body}\n"
 
@@ -54,4 +58,5 @@ class Note:
             created_at=parse_dt(meta.get("created_at", "")),
             updated_at=parse_dt(meta.get("updated_at", "")),
             status=meta.get("status", "PERMANENT"),
+            source=SourceMetadata.from_dict(meta.get("source")),
         )

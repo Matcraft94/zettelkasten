@@ -1,5 +1,5 @@
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, UploadFile, File, BackgroundTasks
 from pydantic import BaseModel
 from typing import List, Optional, Dict, Any
 import uvicorn
@@ -19,6 +19,8 @@ from ..services.graph_rag import GraphRAGService
 from ..services.agentic_rag import AgenticRAGService
 from ..models.note import Note
 from ..storage.utils import inverse_link_type
+from ..storage.uploads import UploadStorage
+from ..services.ingestion.pipeline import IngestionPipeline
 
 app = FastAPI(title="Zettelkasten Assistant", version="0.1.0")
 
@@ -42,6 +44,9 @@ raptor_svc = RAPTORService(db=db, llm=llm, communities=communities_svc)
 graph_rag_svc = GraphRAGService(db=db, search_svc=search_svc, communities=communities_svc)
 adaptive_svc = AdaptiveRAGService(llm=llm, search_svc=search_svc, query_transform=query_transform_svc, crag=crag_svc)
 agentic_svc = AgenticRAGService(llm=llm, search_svc=search_svc, query_transform=query_transform_svc, crag=crag_svc, graph_rag=graph_rag_svc)
+
+upload_storage = UploadStorage()
+ingestion_pipeline = IngestionPipeline(repo, db, llm, upload_storage)
 
 class NoteIn(BaseModel):
     title: str
@@ -295,6 +300,124 @@ def run_ceqrc(note_id: str):
     note = flow.crystallize(note)
     results = flow.connect(note)
     return {"probe": probe, "metadata": results["metadata"], "link_suggestions": results["link_suggestions"]}
+
+# ------------------- Document Ingestion -------------------
+
+class ProcessRequest(BaseModel):
+    document_id: str
+    strategy: str = "summary"
+    language: str = "auto"
+    link_mode: str = "suggest"
+    options: Optional[Dict[str, Any]] = None
+
+@app.post("/ingest/upload")
+async def ingest_upload(file: UploadFile = File(...)):
+    """Upload a document file for ingestion."""
+    content = await file.read()
+    mime = file.content_type or ""
+    try:
+        doc_id, file_hash = upload_storage.save_upload(content, file.filename, mime)
+    except ValueError as e:
+        raise HTTPException(status_code=413, detail=str(e))
+
+    # Check for duplicates
+    existing = db.find_source_by_hash(file_hash)
+    if existing:
+        upload_storage.delete_upload(doc_id)
+        raise HTTPException(status_code=409, detail={
+            "message": "Duplicate file", "existing_document_id": existing["id"],
+            "notes_created": existing["notes_created"],
+        })
+
+    db.upsert_source_document(doc_id, file.filename, file_hash, len(content), mime)
+    return {"document_id": doc_id, "filename": file.filename, "size": len(content),
+            "file_hash": file_hash, "status": "uploaded"}
+
+@app.post("/ingest/process")
+def ingest_process(req: ProcessRequest, background_tasks: BackgroundTasks):
+    """Process an uploaded document with a chosen extraction strategy."""
+    doc = db.get_source_document(req.document_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found")
+
+    # For large documents, run async
+    if background_tasks and req.options and req.options.get("async"):
+        background_tasks.add_task(ingestion_pipeline.process, req.document_id,
+                                  req.strategy, req.language, req.link_mode, req.options)
+        return {"document_id": req.document_id, "status": "processing"}
+
+    result = ingestion_pipeline.process(
+        req.document_id, req.strategy, req.language, req.link_mode, req.options or {})
+    if result.status == "failed":
+        raise HTTPException(status_code=500, detail=result.error_message)
+    return {"document_id": result.document_id, "status": result.status,
+            "note_ids": result.note_ids, "notes_created": result.notes_created,
+            "link_suggestions": result.link_suggestions}
+
+@app.post("/ingest/upload-and-process")
+async def ingest_upload_and_process(
+    file: UploadFile = File(...), strategy: str = "summary",
+    language: str = "auto", link_mode: str = "suggest",
+):
+    """Upload and process a document in one call."""
+    content = await file.read()
+    mime = file.content_type or ""
+    try:
+        doc_id, file_hash = upload_storage.save_upload(content, file.filename, mime)
+    except ValueError as e:
+        raise HTTPException(status_code=413, detail=str(e))
+
+    db.upsert_source_document(doc_id, file.filename, file_hash, len(content), mime)
+    result = ingestion_pipeline.process(doc_id, strategy, language, link_mode)
+    return {"document_id": result.document_id, "status": result.status,
+            "note_ids": result.note_ids, "notes_created": result.notes_created,
+            "link_suggestions": result.link_suggestions}
+
+@app.get("/ingest/status/{doc_id}")
+def ingest_status(doc_id: str):
+    doc = db.get_source_document(doc_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found")
+    return doc
+
+@app.get("/ingest/documents")
+def ingest_list_documents(status: Optional[str] = None, limit: int = 50, offset: int = 0):
+    return db.list_source_documents(status, limit, offset)
+
+@app.delete("/ingest/documents/{doc_id}")
+def ingest_delete_document(doc_id: str):
+    doc = db.get_source_document(doc_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found")
+    upload_storage.delete_upload(doc_id)
+    db.delete_source_document(doc_id)
+    return {"ok": True}
+
+@app.post("/ingest/{doc_id}/apply-links")
+def ingest_apply_links(doc_id: str, links: List[Dict[str, str]]):
+    """Apply selected link suggestions."""
+    applied = 0
+    for link in links:
+        from_id = link.get("from")
+        to_id = link.get("to")
+        link_type = link.get("type", "related")
+        if not from_id or not to_id:
+            continue
+        inv = inverse_link_type(link_type)
+        db.conn.execute(
+            "INSERT INTO link(source_id,target_id,type,inverse_type,created_at) VALUES(?,?,?,?,datetime('now'))",
+            (from_id, to_id, link_type, inv))
+        # Update note frontmatter
+        try:
+            note = repo.load(from_id)
+            if not any(x.get("to") == to_id for x in note.links):
+                note.links.append({"to": to_id, "type": link_type})
+                repo.save(note)
+        except FileNotFoundError:
+            pass
+        applied += 1
+    db.conn.commit()
+    return {"applied": applied}
 
 def main():
     uvicorn.run(app, host=ZK_HOST, port=ZK_PORT)

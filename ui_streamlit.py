@@ -244,7 +244,7 @@ def _on_strategy_change():
 
 st.title("🧠 Zettelkasten Assistant")
 
-tab1, tab2, tab3 = st.tabs(["Create / Edit", "Search", "Links & CEQRC"])
+tab1, tab2, tab3, tab4 = st.tabs(["Create / Edit", "Search", "Import Document", "Links & CEQRC"])
 
 with tab1:
     st.header("Create Note")
@@ -441,6 +441,80 @@ with tab2:
         renderers.get(strat, _render_hybrid_results)(results)
 
 with tab3:
+    st.header("Import Document")
+
+    uploaded_files = st.file_uploader(
+        "Upload documents",
+        type=["pdf", "docx", "xlsx", "md", "txt", "csv"],
+        accept_multiple_files=True,
+        help="Supported: PDF, Word, Excel, Markdown, Text, CSV",
+    )
+
+    col_strat, col_lang, col_link = st.columns(3)
+    with col_strat:
+        strategy = st.selectbox(
+            "Extraction Strategy",
+            ["summary", "section", "atomic", "hierarchical", "qa"],
+            index=0,
+            help="summary: 1 note | section: 1/heading | atomic: 1/concept | hierarchical: summary+details | qa: Q&A pairs",
+        )
+    with col_lang:
+        language = st.selectbox("Language", ["auto", "es", "en"], index=0)
+    with col_link:
+        link_mode = st.selectbox(
+            "Link Mode", ["suggest", "auto_link", "full_auto"], index=0,
+            help="suggest: review first | auto_link: best only | full_auto: all links",
+        )
+
+    with st.expander("Advanced Options"):
+        max_chunks = st.slider("Max notes per document", 1, 100, 50)
+        auto_embed = st.toggle("Auto-generate embeddings", value=True)
+
+    if uploaded_files and st.button("Import", type="primary"):
+        for f in uploaded_files:
+            with st.status(f"Processing {f.name}...", expanded=True) as status:
+                try:
+                    r = requests.post(
+                        f"{API}/ingest/upload-and-process",
+                        files={"file": (f.name, f.getvalue(), f.type)},
+                        params={"strategy": strategy, "language": language, "link_mode": link_mode},
+                    )
+                    if r.ok:
+                        data = r.json()
+                        st.write(f"**{f.name}**: {data['notes_created']} notes created")
+                        for nid in data.get("note_ids", []):
+                            st.write(f"  - `{nid}`")
+                        # Show link suggestions
+                        suggestions = data.get("link_suggestions", [])
+                        if suggestions:
+                            st.write(f"  {len(suggestions)} link suggestions found")
+                            for s in suggestions[:10]:
+                                st.write(f"  → {s['to']} ({s['type']}, conf={s['confidence']:.2f})")
+                        status.update(label=f"{f.name}: done", state="complete")
+                    else:
+                        status.update(label=f"{f.name}: failed", state="error")
+                        st.error(r.text)
+                except Exception as e:
+                    status.update(label=f"{f.name}: error", state="error")
+                    st.error(str(e))
+
+    # Recent imports
+    st.divider()
+    st.subheader("Recent Imports")
+    try:
+        r = requests.get(f"{API}/ingest/documents", params={"limit": 10})
+        if r.ok:
+            docs = r.json()
+            if docs:
+                for d in docs:
+                    status_icon = {"completed": "✅", "processing": "⏳", "uploaded": "📤", "failed": "❌"}.get(d["status"], "?")
+                    st.write(f"{status_icon} **{d['filename']}** — {d['status']} ({d['notes_created']} notes)")
+            else:
+                st.caption("No documents imported yet.")
+    except Exception:
+        st.caption("API not available")
+
+with tab4:
     st.header("Backlinks & CEQRC")
     nid2 = st.text_input("Note ID", key="nid_bk")
     if st.button("Show Backlinks"):
