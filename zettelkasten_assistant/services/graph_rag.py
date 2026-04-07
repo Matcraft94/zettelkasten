@@ -30,6 +30,10 @@ class GraphRAGService:
         self.search_svc = search_svc
         self.communities = communities
 
+    def search(self, query: str, max_hops: int = 3, max_notes: int = 5) -> Dict:
+        """Alias for local_search, used by the API endpoint."""
+        return self.local_search(query, max_hops=max_hops, max_notes=max_notes)
+
     def local_search(self, query: str, max_hops: int = 2,
                      max_seeds: int = 3, max_notes: int = 15) -> Dict:
         """Local graph search: seed -> traverse -> assemble context.
